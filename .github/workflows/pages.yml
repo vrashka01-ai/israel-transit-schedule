@@ -1,0 +1,133 @@
+name: Daily transit schedule
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/pages.yml']
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: 'First deployment only: permit missing previous build-stats.json (HTTP 404)'
+        type: boolean
+        default: false
+
+permissions: {}
+concurrency:
+  group: transit-schedule-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - name: Check out source code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Configure GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Run offline tests
+        run: python -B -m unittest discover -s tools/tests -p 'test_*.py' -v
+
+      - name: Read previous public coverage statistics
+        id: previous
+        env:
+          PAGES_BASE_URL: ${{ vars.PUBLIC_PAGES_BASE_URL || steps.pages.outputs.base_url }}
+          REPOSITORY: ${{ github.repository }}
+          BOOTSTRAP: ${{ (github.event_name == 'workflow_dispatch' && inputs.bootstrap) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == '259d8704a8c0f477d859a6a8a6d32f289c49ff80') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="${PAGES_BASE_URL:-https://${REPOSITORY%%/*}.github.io/${REPOSITORY#*/}}"
+          if [[ "$base" != https://* ]]; then
+            echo "Pages URL must use HTTPS." >&2
+            exit 1
+          fi
+          status="$(curl --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --max-time 45 --output "$RUNNER_TEMP/previous-build-stats.json" \
+            --write-out '%{http_code}' "${base%/}/build-stats.json")"
+          case "$status" in
+            200)
+              printf 'bootstrap=false\n' >> "$GITHUB_OUTPUT"
+              ;;
+            404)
+              if [[ "$BOOTSTRAP" != true ]]; then
+                echo "Previous statistics missing. Bootstrap is allowed only for the authorized initial push or an explicitly requested first deployment." >&2
+                exit 1
+              fi
+              printf 'bootstrap=true\n' >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Previous statistics unavailable (HTTP $status); keeping existing Pages content." >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Download official production GTFS
+        env:
+          GTFS_URL: https://gtfs.mot.gov.il/gtfsfiles/israel-public-transportation.zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          time curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --max-time 120 --output "$RUNNER_TEMP/official-gtfs.zip" "$GTFS_URL"
+
+      - name: Build cloud-only internal tile index
+        shell: bash
+        run: |
+          set -euo pipefail
+          time python -B tools/build_gtfs_index.py "$RUNNER_TEMP/official-gtfs.zip" "$RUNNER_TEMP/internal-tiles" --grid-divisor 32
+
+      - name: Build bounded phone schedule
+        shell: bash
+        run: |
+          set -euo pipefail
+          time python -B tools/build_gtfs_stop_index.py "$RUNNER_TEMP/internal-tiles" "$RUNNER_TEMP/public-schedule" --max-bytes 100000
+
+      - name: Validate every payload and compare coverage
+        env:
+          BOOTSTRAP: ${{ steps.previous.outputs.bootstrap }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$BOOTSTRAP" == true ]]; then
+            args+=(--bootstrap)
+          else
+            args+=(--previous "$RUNNER_TEMP/previous-build-stats.json")
+          fi
+          time python -B tools/verify_pages.py "$RUNNER_TEMP/public-schedule" "${args[@]}" --min-stops 10000 --min-rows 1000000
+
+      - name: Upload only validated stop schedule
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/public-schedule
+          retention-days: 1
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy validated Pages artifact
+        id: deployment
+        uses: actions/deploy-pages@v4

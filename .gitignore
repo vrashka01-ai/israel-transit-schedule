@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+.env.*
+*.pem
+*.key
+*.zip
+*.json.gz
+/build/
+/dist/
+/out/
+/internal-tiles/
+/public-schedule/
+/build-stats.json
